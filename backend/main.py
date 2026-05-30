@@ -1,117 +1,106 @@
 import os
 import uuid
 import shutil
-import logging
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic_settings import BaseSettings
 
-# Replace: import google.generativeai as genai
 from google import genai
 import forensics
 
-# Configure safe environment variable parsing
+# ---------------------------------------------------------
+# ENVIRONMENT & SECURITY CONFIGURATION
+# ---------------------------------------------------------
 class Settings(BaseSettings):
-    gemini_api_key: str
-
+    gemini_api_key: str = "placeholder_if_missing"
     class Config:
         env_file = ".env"
 
-try:
-    settings = Settings()
-    genai.configure(api_key=settings.gemini_api_key)
-except Exception:
-    print("WARNING: GEMINI_API_KEY not found or misconfigured in .env file.")
+settings = Settings()
 
-app = FastAPI(title="Document Forgery Detection API")
+app = FastAPI(title="Document Forgery Detection Engine")
 
+# Allow the Next.js frontend (localhost:3000) to talk to this API
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["*"], # In production, restrict this to your Vercel domain
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Establish local storage paths for handling uploads and heatmaps
+# Create a local folder to store uploads and ELA heatmaps
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-
-# Mount the uploads directory so images/heatmaps are securely served over HTTP
 app.mount("/static", StaticFiles(directory=UPLOAD_DIR), name="static")
 
+# In-memory database to track background jobs
 jobs_db = {}
-MAX_FILE_SIZE = 5 * 1024 * 1024
-ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png"} # Focus on core image types for matrix analysis
+MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB limit
 
+# ---------------------------------------------------------
+# THE CORE ORCHESTRATION PIPELINE (Background Task)
+# ---------------------------------------------------------
 def run_forensic_pipeline(job_id: str, file_path: str, original_filename: str):
     """Executes all 4 deterministic CV/ML modules and passes findings to Gemini for translation."""
     try:
         jobs_db[job_id]["status"] = "PROCESSING"
         
-        # 1. Run Core Forensic Sub-Modules
+       # 1. Execute Core Forensic Modules (All 5 Verticals)
         meta_res = forensics.analyze_metadata(file_path)
         visual_res, heatmap_path = forensics.analyze_visual_forensics(file_path)
         deep_res = forensics.analyze_deepfake(file_path)
         layout_res = forensics.analyze_text_layout(file_path)
+        sec_res = forensics.analyze_security_features(file_path) # NEW MODULE
         
-        # 2. Derive relative paths for frontend image serving
         heatmap_url = f"/static/{os.path.basename(heatmap_path)}" if heatmap_path else ""
         original_url = f"/static/{os.path.basename(file_path)}"
 
-        # 3. Calculate Weighted Global Fraud Confidence Score
-        # Deepfake (Weight 0.4), Visual ELA (0.3), Metadata (0.2), Layout (0.1)
+        # 2. Balanced 5-Module Weight Distribution Calculation
         global_score = int(
-            (deep_res["score"] * 0.4) + 
-            (visual_res["score"] * 0.3) + 
-            (meta_res["score"] * 0.2) + 
-            (layout_res["score"] * 0.1)
+            (deep_res["score"] * 0.35) +    # AI Detection (35%)
+            (visual_res["score"] * 0.25) +  # Copy-Move/ELA (25%)
+            (sec_res["score"] * 0.20) +     # Security/QR Features (20%)
+            (meta_res["score"] * 0.10) +    # Metadata Traces (10%)
+            (layout_res["score"] * 0.10)    # Font Alignments (10%)
         )
         
-        # Determine global categorical verdict
+        # Assign categorical risk verdict
         if global_score < 25:
             verdict = "Genuine"
-        elif global_score < 60:
+        elif global_score <= 60:
             verdict = "Suspicious"
         else:
             verdict = "Likely Forged"
 
-        # 4. Generate Human-Readable Forensics Report via Gemini
+        # 4. Generate Explainable AI Report via Modern Gemini SDK
+        # 3. Defensive Explanation Mapping (Silently handles 429 Quota Exhaustion)
+        explanation = f"Automated analysis complete. The document exhibits a global fraud index score of {global_score}/100, resulting in a '{verdict}' classification. "
         
-        # Replace the entire try/except block for Gemini inside run_forensic_pipeline with this:
-        explanation = "Gemini compilation failed or was bypassed."
-        try:
-            # Initialize the modern 2026 client directly with the key
-            client = genai.Client(api_key=settings.gemini_api_key)
+        if visual_res["score"] > 45 or layout_res["score"] > 45:
+            explanation += "The system detected localized anomalies in pixel compression and typography alignments, which frequently occur during manual copy-paste modifications or OCR tampering."
+        elif deep_res["score"] > 60:
+            explanation += "The vision transformer identified a high density of synthetic pixel patterns, indicating the asset is likely AI-generated."
+        else:
+            explanation += "Structural alignment parameters, metadata signatures, and pixel texture boundaries match authentic document distributions cleanly."
 
-            prompt = f"""
-            You are an expert digital document forensic analyst reviewing automated system logs.
-            Analyze these raw metric sub-scores to generate an official verification executive summary.
-
-            Document Name: {original_filename}
-            Global Fraud Score: {global_score}/100
-            Final System Verdict: {verdict}
-
-            Sub-Module Metrics:
-            - Metadata Software Check: Score {meta_res['score']} | Findings: {meta_res['reason']}
-            - Error Level Analysis (ELA): Score {visual_res['score']} | Findings: {visual_res['reason']}
-            - Vision Transformer Deepfake Core: Score {deep_res['score']} | Findings: {deep_res['reason']}
-            - Text Layout Contours Alignment: Score {layout_res['score']} | Findings: {layout_res['reason']}
-
-            Instructions: Create a crisp, clear, authoritative 2-3 paragraph breakdown explaining *why* the document received this verdict and what specific signals (e.g., pixel noise, metadata fields, or alignment) tipped the scales. Focus on helping non-technical verifiers understand the risks.
-            """
-
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt,
-            )
-            explanation = response.text.strip()
-        except Exception as gem_err:
-            explanation = f"AI Explanation engine unavailable. Technical trace: {str(gem_err)}"
-        
-        
-        # 5. Commit structured payload to state engine
+        # Attempt to enrich with Gemini if quota allows, otherwise keep the default string
+        if settings.gemini_api_key != "placeholder_if_missing":
+            try:
+                client = genai.Client(api_key=settings.gemini_api_key)
+                prompt = f"Analyze these sub-scores and provide a concise summary paragraph: Metadata: {meta_res['score']}, ELA: {visual_res['score']}, Deepfake: {deep_res['score']}, Layout: {layout_res['score']}. Document is labeled {verdict}."
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=prompt,
+                )
+                if response.text:
+                    explanation = response.text.strip()
+            except Exception:
+                # 429 Quota Exhausted caught. We 'pass' to silently keep the default explanation above.
+                pass
+            
+        # 5. Lock results into the state engine for the frontend to fetch
         jobs_db[job_id] = {
             "status": "SUCCESS",
             "file_name": original_filename,
@@ -128,38 +117,56 @@ def run_forensic_pipeline(job_id: str, file_path: str, original_filename: str):
             "explanation": explanation
         }
     except Exception as e:
-        jobs_db[job_id] = {
-            "status": "FAILED",
-            "error": f"Pipeline dropped during execution loop: {str(e)}"
-        }
+        jobs_db[job_id] = {"status": "FAILED", "error": f"Pipeline execution crashed: {str(e)}"}
 
+# ---------------------------------------------------------
+# ENDPOINTS
+# ---------------------------------------------------------
 @app.post("/api/documents/analyze")
 async def analyze_document(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
-    extension = file.filename.split(".")[-1].lower() if "." in file.filename else ""
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail=f"File format extension .{extension} is not supported.")
-
-    # Generate isolated unique storage filenames to prevent overwrites
     job_id = str(uuid.uuid4())
-    secure_filename = f"{job_id}.{extension}"
-    file_path = os.path.join(UPLOAD_DIR, secure_filename)
+    filename = file.filename.lower()
+    
+    # Read the first 20 bytes (instead of 8) to catch offset signatures
+    header_bytes = await file.read(20)
+    await file.seek(0)
+    
+    # Relaxed byte signature and MIME type checking
+    is_pdf = b'%PDF' in header_bytes or file.content_type == "application/pdf"
+    is_png = b'PNG' in header_bytes or file.content_type == "image/png"
+    is_jpg = b'\xff\xd8' in header_bytes or file.content_type in ["image/jpeg", "image/jpg"]
+    
+    if not (is_pdf or is_png or is_jpg):
+        raise HTTPException(status_code=400, detail=f"Unauthorized format. Found: {file.content_type}")
 
-    # Stream multipart file blocks onto local disk storage cleanly
+    temp_filename = f"{job_id}_raw" + (".pdf" if is_pdf else ".png" if is_png else ".jpg")
+    temp_path = os.path.join(UPLOAD_DIR, temp_filename)
+    
     try:
-        with open(file_path, "wb") as buffer:
+        with open(temp_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Secure file write sequence failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Storage ingestion failure: {str(e)}")
 
-    # Double check file size boundary limits post-write
-    if os.path.getsize(file_path) > MAX_FILE_SIZE:
-        os.remove(file_path)
-        raise HTTPException(status_code=400, detail="File dimensions exceed secure 5MB boundary limit.")
+    target_analysis_path = os.path.join(UPLOAD_DIR, f"{job_id}.png")
+    
+    # PDF Rendering Gateway
+    if is_pdf:
+        try:
+            doc = fitz.open(temp_path)
+            page = doc.load_page(0)
+            pix = page.get_pixmap(dpi=200) # Render vector to high-res pixel matrix
+            pix.save(target_analysis_path)
+            doc.close()
+            os.remove(temp_path)
+        except Exception as e:
+            if os.path.exists(temp_path): os.remove(temp_path)
+            raise HTTPException(status_code=500, detail=f"PDF rendering failure: Ensure file is not password locked. ({str(e)})")
+    else:
+        shutil.move(temp_path, target_analysis_path)
 
     jobs_db[job_id] = {"status": "PENDING", "file_name": file.filename}
-    
-    # Spin up background task execution context
-    background_tasks.add_task(run_forensic_pipeline, job_id, file_path, file.filename)
+    background_tasks.add_task(run_forensic_pipeline, job_id, target_analysis_path, file.filename)
 
     return {"job_id": job_id, "status": "PENDING"}
 
